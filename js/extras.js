@@ -1698,6 +1698,11 @@
     var SQ_LS = 'ktv.sq';
     var SQ_KEY_RE = /^(AIza[\w-]{30,}|AQ\.[\w.-]{20,})$/;
     function sqKey() { try { return localStorage.getItem(SQ_LS) || ''; } catch (e) { return ''; } }
+    /* first choice: a Cloudflare Worker (katvan-worker) that holds the Gemini key itself, so it never sleeps and
+       nothing has to be stored in this browser; the stored key and the local bridge are only fallbacks */
+    var SQ_WORKER = 'https://katvan-ask.przyyryair.workers.dev/ask';
+    /* ask Chrome not to evict this origin's storage, which is where the fallback key lives */
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* ignore */ }
     var SQ_BRIDGE = 'http://127.0.0.1:8799/ask';
     /* the same bridge on Render (katvan-claude), for when the computer is off; its key is stored like the Gemini key */
     var SQ_CLOUD = 'https://katvan-claude.onrender.com/ask';
@@ -1780,14 +1785,29 @@
           return j && j.candidates ? j : ask(i + 1);
         });
       }
-      bridge().then(function (b) {
-        return b || cloud();
-      }).then(function (b) {
-        if (b) return b.text;
+      function worker() {
+        var ctl = window.AbortController ? new AbortController() : null;
+        var timer = ctl ? setTimeout(function () { ctl.abort(); }, 45000) : 0;
+        return fetch(SQ_WORKER, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: q, signal: ctl ? ctl.signal : undefined })
+          .then(function (r) { clearTimeout(timer); return r.ok ? r.text().then(function (t) { return t ? { text: t } : null; }) : null; },
+            function () { clearTimeout(timer); return null; });
+      }
+      function direct() {
         return ask(0).then(function (j) {
           var parts = j && j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts;
-          return parts ? parts.map(function (p) { return p.text || ''; }).join('') : '';
+          var t = parts ? parts.map(function (p) { return p.text || ''; }).join('') : '';
+          return t ? { text: t } : null;
         });
+      }
+      /* Worker → the key stored in this browser → the local bridge → the old Render bridge (if its key is stored) */
+      worker().then(function (b) {
+        return b || direct();
+      }).then(function (b) {
+        return b || bridge();
+      }).then(function (b) {
+        return b || cloud();
+      }).then(function (b) {
+        return b ? b.text : '';
       }).then(function (text) {
         text = text || '';
         text = text.replace(/\*\*|__|^#+\s*/gm, '').replace(/\s*\n\s*/g, ' ').trim();
