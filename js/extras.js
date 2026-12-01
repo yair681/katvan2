@@ -1717,19 +1717,31 @@
       { id: 'gemini-2.5-flash', cfg: { thinkingConfig: { thinkingBudget: 0 } } }
     ];
     var SQ_PROMPT = 'ענה על השאלה הבאה בעברית, במשפט אחד בשורה אחת ובטקסט רגיל בלבד: בלי Markdown, בלי כוכביות, בלי ירידת שורה ובלי לחזור על השאלה.\n\n';
-    var sqLast = 0, sqClean = false, sqBusy = false;
+    var SQ_PROMPT_LONG = 'ענה על השאלה הבאה בעברית, בפסקה אחת של שלושה עד שישה משפטים: תשובה ברורה ואחריה הסבר קצר. טקסט רגיל בלבד: בלי Markdown, בלי כוכביות, בלי רשימות, בלי ירידת שורה ובלי לחזור על השאלה.\n\n';
+    /* two clean Ctrl taps = a one-line answer, three = a detailed paragraph. After the second tap we wait
+       SQ_GAP for a third one before answering, so the short answer comes that much later. */
+    var SQ_GAP = 400;
+    var sqLast = 0, sqTaps = 0, sqTimer = 0, sqClean = false, sqBusy = false;
+    function sqResetTaps() { sqTaps = 0; sqLast = 0; clearTimeout(sqTimer); sqTimer = 0; }
     /* a "clean" Ctrl tap is Ctrl pressed and released with no other key or click in between */
-    document.addEventListener('keydown', function (e) { sqClean = e.key === 'Control' && (e.repeat ? sqClean : true); }, true);
-    document.addEventListener('mousedown', function () { sqClean = false; sqLast = 0; }, true);
+    document.addEventListener('keydown', function (e) {
+      sqClean = e.key === 'Control' && (e.repeat ? sqClean : true);
+      if (e.key !== 'Control') sqResetTaps();
+    }, true);
+    document.addEventListener('mousedown', function () { sqClean = false; sqResetTaps(); }, true);
     document.addEventListener('keyup', function (e) {
       if (e.key !== 'Control') return;
-      if (!sqClean) { sqLast = 0; return; }
+      if (!sqClean) { sqResetTaps(); return; }
       sqClean = false;
       var now = Date.now();
-      if (now - sqLast < 400) { sqLast = 0; secretAnswer(); } else sqLast = now;
+      sqTaps = now - sqLast < SQ_GAP ? sqTaps + 1 : 1;
+      sqLast = now;
+      clearTimeout(sqTimer); sqTimer = 0;
+      if (sqTaps >= 3) { sqResetTaps(); secretAnswer(true); }
+      else if (sqTaps === 2) sqTimer = setTimeout(function () { sqResetTaps(); secretAnswer(false); }, SQ_GAP);
     }, true);
 
-    function secretAnswer() {
+    function secretAnswer(long) {
       if (sqBusy) return;
       var sel = window.getSelection();
       if (!sel.rangeCount || sel.isCollapsed) return;
@@ -1743,7 +1755,7 @@
         return;
       }
       sqBusy = true;
-      var log = { at: Date.now(), q: q, steps: [], done: false };
+      var log = { at: Date.now(), q: q, long: !!long, steps: [], done: false };
       sqLog = log;
       sqRun(q, log).then(function (b) {
         var text = (b && b.text) || '';
@@ -1795,8 +1807,11 @@
       });
     }
     function sqRun(q, log) {
+      var prompt = log.long ? SQ_PROMPT_LONG : SQ_PROMPT;
+      /* the bridges get the question as is, so a detailed request is spelled out in it */
+      var qText = log.long ? 'תן תשובה מפורטת בפסקה אחת (שלושה עד שישה משפטים): ' + q : q;
       function worker() {
-        return sqFetchStep(log, 'worker', SQ_WORKER, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: q }, 45000);
+        return sqFetchStep(log, 'worker', SQ_WORKER + (log.long ? '?long=1' : ''), { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: q }, 45000);
       }
       /* the key stored in this browser, straight to Gemini; each model is its own step */
       function direct(i) {
@@ -1804,7 +1819,7 @@
         if (!key) { log.steps.push({ via: 'direct', status: -1 }); return Promise.resolve(null); }
         if (i >= SQ_MODELS.length) return Promise.resolve(null);
         var m = SQ_MODELS[i];
-        var body = { contents: [{ parts: [{ text: SQ_PROMPT + q }] }] };
+        var body = { contents: [{ parts: [{ text: prompt + q }] }] };
         if (m.cfg) body.generationConfig = m.cfg;
         return sqFetchStep(log, 'direct', SQ_URL + m.id + ':generateContent', {
           method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body)
@@ -1824,13 +1839,13 @@
       }
       /* the local bridge to a Claude session (katvan-bridge/server.js) */
       function bridge() {
-        return sqFetchStep(log, 'bridge', SQ_BRIDGE, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: q, targetAddressSpace: 'loopback' }, 115000);
+        return sqFetchStep(log, 'bridge', SQ_BRIDGE, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: qText, targetAddressSpace: 'loopback' }, 115000);
       }
       /* the old Render bridge, only if its key is stored */
       function cloud() {
         var ck = sqCloudKey();
         if (!ck) return Promise.resolve(null);
-        return sqFetchStep(log, 'cloud', SQ_CLOUD, { method: 'POST', headers: { 'Content-Type': 'text/plain', 'X-Katvan-Key': ck }, body: q }, 150000);
+        return sqFetchStep(log, 'cloud', SQ_CLOUD, { method: 'POST', headers: { 'Content-Type': 'text/plain', 'X-Katvan-Key': ck }, body: qText }, 150000);
       }
       /* Worker → the key stored in this browser → the local bridge → the old Render bridge */
       return worker().then(function (b) { return b || direct(0); })
@@ -1967,7 +1982,7 @@
           : sqLog.result === 'moved' ? 'התשובה הגיעה, אבל הטקסט שסימנת השתנה בינתיים ולכן לא הוחלף'
           : 'לא נענתה';
         h += '<div style="margin-top:4px;color:var(--text-2)">בשעה ' + when.toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' }) +
-          ', ' + when.toLocaleDateString('he-IL') + '</div>';
+          ', ' + when.toLocaleDateString('he-IL') + (sqLog.long ? ', תשובה מפורטת (שלוש לחיצות)' : ', תשובה קצרה (שתי לחיצות)') + '</div>';
         h += '<div style="margin-top:4px;padding:8px 10px;background:var(--chrome-2);border-radius:8px">' + sqEsc(q) + '</div>';
         h += '<div style="margin-top:6px;font-weight:600;color:' + (sqLog.result === 'ok' ? 'var(--ok)' : sqLog.done ? 'var(--danger)' : 'var(--text-2)') + '">' + sqEsc(res) + '</div>';
         h += '<ul style="list-style:none;margin:4px 0 0;padding:0">' + sqLog.steps.map(sqStepHtml).join('') + '</ul>';
