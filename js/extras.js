@@ -1742,85 +1742,241 @@
         K.act(function () { K.exec('delete'); });
         return;
       }
-      var key = sqKey();
       sqBusy = true;
-      /* first the local bridge to the Claude session (katvan-bridge/server.js); if it isn't running, Gemini */
-      function bridge() {
-        var ctl = window.AbortController ? new AbortController() : null;
-        var timer = ctl ? setTimeout(function () { ctl.abort(); }, 115000) : 0;
-        return fetch(SQ_BRIDGE, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: q, targetAddressSpace: 'loopback', signal: ctl ? ctl.signal : undefined })
-          /* not ok (504: nobody answered in the session) falls through to the cloud */
-          .then(function (r) { clearTimeout(timer); return r.ok ? r.text().then(function (t) { return t ? { text: t } : null; }) : null; },
-            function (err) {
-              clearTimeout(timer);
-              /* last bridge failure, for diagnosis (read from any tab of this origin) */
-              try { localStorage.setItem('ktv.sq.err', new Date().toISOString() + ' ' + (err && err.message) + ' | standalone=' + matchMedia('(display-mode: standalone)').matches); } catch (e) { /* ignore */ }
-              return null;
-            });
-      }
-      /* Render: a sleeping free instance takes about a minute to wake, so the same long timeout */
-      function cloud() {
-        var ck = sqCloudKey();
-        if (!ck) return Promise.resolve(null);
-        var ctl = window.AbortController ? new AbortController() : null;
-        var timer = ctl ? setTimeout(function () { ctl.abort(); }, 150000) : 0;
-        return fetch(SQ_CLOUD, { method: 'POST', headers: { 'Content-Type': 'text/plain', 'X-Katvan-Key': ck }, body: q, signal: ctl ? ctl.signal : undefined })
-          .then(function (r) { clearTimeout(timer); return r.ok ? r.text().then(function (t) { return t ? { text: t } : null; }) : null; },
-            function () { clearTimeout(timer); return null; });
-      }
-      function ask(i) {
-        if (!key || i >= SQ_MODELS.length) return Promise.resolve(null);
-        var m = SQ_MODELS[i];
-        var ctl = window.AbortController ? new AbortController() : null;
-        var timer = ctl ? setTimeout(function () { ctl.abort(); }, 15000) : 0;
-        var body = { contents: [{ parts: [{ text: SQ_PROMPT + q }] }] };
-        if (m.cfg) body.generationConfig = m.cfg;
-        return fetch(SQ_URL + m.id + ':generateContent', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-          body: JSON.stringify(body),
-          signal: ctl ? ctl.signal : undefined
-        }).then(function (r) { return r.ok ? r.json() : null; }, function () { return null; }).then(function (j) {
-          clearTimeout(timer);
-          return j && j.candidates ? j : ask(i + 1);
-        });
-      }
-      function worker() {
-        var ctl = window.AbortController ? new AbortController() : null;
-        var timer = ctl ? setTimeout(function () { ctl.abort(); }, 45000) : 0;
-        return fetch(SQ_WORKER, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: q, signal: ctl ? ctl.signal : undefined })
-          .then(function (r) { clearTimeout(timer); return r.ok ? r.text().then(function (t) { return t ? { text: t } : null; }) : null; },
-            function () { clearTimeout(timer); return null; });
-      }
-      function direct() {
-        return ask(0).then(function (j) {
-          var parts = j && j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts;
-          var t = parts ? parts.map(function (p) { return p.text || ''; }).join('') : '';
-          return t ? { text: t } : null;
-        });
-      }
-      /* Worker → the key stored in this browser → the local bridge → the old Render bridge (if its key is stored) */
-      worker().then(function (b) {
-        return b || direct();
-      }).then(function (b) {
-        return b || bridge();
-      }).then(function (b) {
-        return b || cloud();
-      }).then(function (b) {
-        return b ? b.text : '';
-      }).then(function (text) {
-        text = text || '';
+      var log = { at: Date.now(), q: q, steps: [], done: false };
+      sqLog = log;
+      sqRun(q, log).then(function (b) {
+        var text = (b && b.text) || '';
         text = text.replace(/\*\*|__|^#+\s*/gm, '').replace(/\s*\n\s*/g, ' ').trim();
         /* only replace if the question is still there, untouched */
-        if (!text || !K.inEditor(range.commonAncestorContainer) || range.toString().trim() !== q) return;
+        if (!text) { log.result = 'none'; return; }
+        if (!K.inEditor(range.commonAncestorContainer) || range.toString().trim() !== q) { log.result = 'moved'; return; }
         var s = window.getSelection();
         s.removeAllRanges();
         s.addRange(range);
         K.setSavedRange(range);
         K.act(function () { K.exec('insertText', text); });
-      }).catch(function () { /* silent by design */ }).then(function () {
+        log.result = 'ok';
+      }).catch(function (e) { log.result = 'error'; log.error = e && e.message; }).then(function () {
+        log.done = true;
+        log.ms = Date.now() - log.at;
+        try { localStorage.setItem('ktv.sq.log', JSON.stringify(log)); } catch (e) { /* ignore */ }
         sqBusy = false;
+        if (sqPanelOpen) sqRenderPanel();
       });
+    }
+
+    /* every path records a step {via, status, ms, model, errs, text}: status 200 = answered, 0 = no connection,
+       -1 = skipped (no key), otherwise the HTTP status */
+    function sqFetchStep(log, via, url, opts, ms) {
+      var t0 = Date.now();
+      var ctl = window.AbortController ? new AbortController() : null;
+      var timer = ctl ? setTimeout(function () { ctl.abort(); }, ms) : 0;
+      if (ctl) opts.signal = ctl.signal;
+      var step = { via: via };
+      log.steps.push(step);
+      if (sqPanelOpen) sqRenderPanel();
+      return fetch(url, opts).then(function (r) {
+        clearTimeout(timer);
+        step.status = r.status;
+        step.model = r.headers.get('X-Model') || '';
+        step.errs = r.headers.get('X-Err') || '';
+        return r.ok ? r.text() : '';
+      }, function (err) {
+        clearTimeout(timer);
+        step.status = 0;
+        step.error = err && err.name === 'AbortError' ? 'timeout' : (err && err.message) || '';
+        return '';
+      }).then(function (t) {
+        step.ms = Date.now() - t0;
+        if (step.status === 200 && !t) step.status = 204;
+        if (sqPanelOpen) sqRenderPanel();
+        return t ? { text: t } : null;
+      });
+    }
+    function sqRun(q, log) {
+      function worker() {
+        return sqFetchStep(log, 'worker', SQ_WORKER, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: q }, 45000);
+      }
+      /* the key stored in this browser, straight to Gemini; each model is its own step */
+      function direct(i) {
+        var key = sqKey();
+        if (!key) { log.steps.push({ via: 'direct', status: -1 }); return Promise.resolve(null); }
+        if (i >= SQ_MODELS.length) return Promise.resolve(null);
+        var m = SQ_MODELS[i];
+        var body = { contents: [{ parts: [{ text: SQ_PROMPT + q }] }] };
+        if (m.cfg) body.generationConfig = m.cfg;
+        return sqFetchStep(log, 'direct', SQ_URL + m.id + ':generateContent', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body)
+        }, 15000).then(function (b) {
+          var step = log.steps[log.steps.length - 1];
+          step.model = m.id;
+          var t = '';
+          try {
+            var j = b && JSON.parse(b.text);
+            var parts = j && j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts;
+            t = parts ? parts.map(function (p) { return p.text || ''; }).join('') : '';
+          } catch (e) { /* not JSON */ }
+          if (t) return { text: t };
+          if (step.status === 200) step.status = 204;
+          return direct(i + 1);
+        });
+      }
+      /* the local bridge to a Claude session (katvan-bridge/server.js) */
+      function bridge() {
+        return sqFetchStep(log, 'bridge', SQ_BRIDGE, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: q, targetAddressSpace: 'loopback' }, 115000);
+      }
+      /* the old Render bridge, only if its key is stored */
+      function cloud() {
+        var ck = sqCloudKey();
+        if (!ck) return Promise.resolve(null);
+        return sqFetchStep(log, 'cloud', SQ_CLOUD, { method: 'POST', headers: { 'Content-Type': 'text/plain', 'X-Katvan-Key': ck }, body: q }, 150000);
+      }
+      /* Worker → the key stored in this browser → the local bridge → the old Render bridge */
+      return worker().then(function (b) { return b || direct(0); })
+        .then(function (b) { return b || bridge(); })
+        .then(function (b) { return b || cloud(); });
+    }
+
+    /* ---------- status panel: hold Space for 5 seconds ----------
+       Shows what happened to the last secret answer and checks Gemini through the Worker right now.
+       While Space is held its key-repeat is swallowed, and the one space it typed is removed when the panel opens. */
+    var sqLog = null, sqPanelOpen = false, sqPanel = null, sqSpaceAt = 0, sqSpaceFired = false, sqLive = null;
+    try { sqLog = JSON.parse(localStorage.getItem('ktv.sq.log') || 'null'); } catch (e) { sqLog = null; }
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== ' ' || e.ctrlKey || e.altKey || e.metaKey) { sqSpaceAt = 0; return; }
+      if (!e.repeat) { sqSpaceAt = Date.now(); sqSpaceFired = false; return; }
+      if (!sqSpaceAt) return;
+      e.preventDefault();
+      if (!sqSpaceFired && Date.now() - sqSpaceAt >= 5000) {
+        sqSpaceFired = true;
+        sqUntypeSpace();
+        sqOpenPanel();
+      }
+    }, true);
+    document.addEventListener('keyup', function (e) { if (e.key === ' ') sqSpaceAt = 0; }, true);
+    function sqUntypeSpace() {
+      var sel = window.getSelection();
+      if (!sel.rangeCount || !sel.isCollapsed || !K.inEditor(sel.anchorNode)) return;
+      var r = sel.getRangeAt(0);
+      var n = r.startContainer, o = r.startOffset;
+      if (n.nodeType !== 3 || o < 1) return;
+      var c = n.data.charAt(o - 1);
+      if (c === ' ' || c === ' ') K.act(function () { K.exec('delete'); });
+    }
+
+    var SQ_VIA = { worker: 'השרת ב-Cloudflare', direct: 'המפתח ששמור בכתבן', bridge: 'הגשר במחשב', cloud: 'השרת הישן ב-Render' };
+    var SQ_MODEL_NAME = { 'gemini-3.5-flash-lite': 'ג׳מיני 3.5 פלאש לייט', 'gemini-2.5-flash-lite': 'ג׳מיני 2.5 פלאש לייט', 'gemini-2.5-flash': 'ג׳מיני 2.5 פלאש' };
+    function sqModelName(id) { return SQ_MODEL_NAME[id] || id; }
+    function sqStatusText(s, via) {
+      if (s === undefined) return 'בודק…';
+      if (s === 200) return 'ענה';
+      if (s === -1) return 'דולג, אין מפתח שמור';
+      if (s === 0) return via === 'bridge' ? 'כבוי' : 'אין חיבור או שלא ענה בזמן';
+      if (s === 204) return 'חזר בלי טקסט';
+      if (s === 429) return 'נגמרה המכסה היומית';
+      if (s === 400) return 'הבקשה נדחתה, ייתכן שהמפתח שגוי';
+      if (s === 401 || s === 403) return 'המפתח נחסם או לא תקף';
+      if (s === 404) return via === 'cloud' ? 'השרת לא קיים' : 'המודל לא קיים';
+      if (s === 502) return 'כל המודלים נכשלו';
+      if (s >= 500) return 'תקלה אצל גוגל (' + s + ')';
+      return 'שגיאה ' + s;
+    }
+    function sqErrsList(errs) {
+      if (!errs) return [];
+      return errs.split(',').filter(Boolean).map(function (x) {
+        var p = x.split(':');
+        return sqModelName(p[0]) + ': ' + sqStatusText(Number(p[1]), 'worker');
+      });
+    }
+    function sqSecs(ms) { return ms == null ? '' : (ms / 1000).toFixed(1) + ' שניות'; }
+    function sqEsc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+
+    function sqOpenPanel() {
+      if (!sqPanel) {
+        sqPanel = document.createElement('div');
+        sqPanel.setAttribute('role', 'dialog');
+        sqPanel.setAttribute('aria-label', 'מצב התשובה הסודית');
+        sqPanel.dir = 'rtl';
+        sqPanel.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(20,28,45,.35);font-family:var(--ui-font);';
+        sqPanel.addEventListener('mousedown', function (e) { if (e.target === sqPanel) sqClosePanel(); });
+        document.body.appendChild(sqPanel);
+      }
+      sqPanelOpen = true;
+      sqPanel.style.display = 'flex';
+      sqRenderPanel();
+      sqLiveCheck();
+    }
+    function sqClosePanel() {
+      sqPanelOpen = false;
+      if (sqPanel) sqPanel.style.display = 'none';
+    }
+    document.addEventListener('keydown', function (e) { if (sqPanelOpen && e.key === 'Escape') { e.preventDefault(); sqClosePanel(); } }, true);
+
+    /* one real question through the Worker, to see right now which model answers and which ones failed */
+    function sqLiveCheck() {
+      sqLive = { steps: [], done: false };
+      var live = sqLive;
+      sqRenderPanel();
+      sqFetchStep(live, 'worker', SQ_WORKER, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: 'בדיקת תקינות: ענה במילה אחת בלבד, המילה תקין' }, 45000)
+        .then(function () { live.done = true; if (sqPanelOpen && live === sqLive) sqRenderPanel(); });
+    }
+
+    function sqStepHtml(st) {
+      var ok = st.status === 200;
+      var color = st.status === undefined || st.status === -1 ? 'var(--text-3)' : ok ? 'var(--ok)' : 'var(--danger)';
+      var line = '<div style="display:flex;justify-content:space-between;gap:12px"><span>' + sqEsc(SQ_VIA[st.via] || st.via) +
+        (st.model && st.via === 'direct' ? ', ' + sqEsc(sqModelName(st.model)) : '') + '</span>' +
+        '<span style="color:' + color + ';font-weight:600">' + sqEsc(sqStatusText(st.status, st.via)) + (st.ms != null && st.status !== -1 ? ' · ' + sqSecs(st.ms) : '') + '</span></div>';
+      var sub = [];
+      if (ok && st.model && st.via === 'worker') sub.push('ענה ' + sqModelName(st.model));
+      sub = sub.concat(sqErrsList(st.errs));
+      if (sub.length) line += '<div style="color:var(--text-2);font-size:13px;margin-top:2px">' + sub.map(sqEsc).join('<br>') + '</div>';
+      return '<li style="padding:8px 0;border-top:1px solid var(--line)">' + line + '</li>';
+    }
+
+    function sqRenderPanel() {
+      if (!sqPanel || !sqPanelOpen) return;
+      var h = '<div style="background:var(--chrome);color:var(--text);border-radius:12px;box-shadow:var(--shadow-pop);width:min(460px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;padding:20px 22px;font-size:14px;line-height:1.5">';
+      h += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><strong style="font-size:17px">מצב התשובה הסודית</strong>' +
+        '<button type="button" data-sq="close" style="border:0;background:var(--hover);color:var(--text);border-radius:8px;padding:4px 12px;cursor:pointer;font:inherit">סגור</button></div>';
+
+      /* the live check */
+      h += '<div style="font-weight:600;margin-top:4px">בדיקה עכשיו</div><ul style="list-style:none;margin:4px 0 0;padding:0">';
+      if (sqLive && sqLive.steps.length) h += sqLive.steps.map(sqStepHtml).join('');
+      else h += '<li style="padding:8px 0;border-top:1px solid var(--line);color:var(--text-3)">בודק…</li>';
+      h += '</ul>';
+      var ls = sqLive && sqLive.steps[0];
+      if (ls && ls.status !== undefined) {
+        var verdict = ls.status === 200
+          ? (ls.errs ? 'ג׳מיני עובד, אבל חלק מהמודלים נכשלו (פירוט למעלה).' : 'ג׳מיני עובד כרגיל.')
+          : ls.status === 0 ? 'אין חיבור לשרת. בדוק את האינטרנט.' : 'ג׳מיני לא עונה כרגע. אם כתוב "נגמרה המכסה", זה יחזור מחר.';
+        h += '<div style="margin-top:6px;color:var(--text-2)">' + sqEsc(verdict) + '</div>';
+      }
+      h += '<div style="color:var(--text-3);font-size:12px;margin-top:4px">מפתח שמור בכתבן: ' + (sqKey() ? 'יש' : 'אין') + '</div>';
+
+      /* the last real question */
+      h += '<div style="font-weight:600;margin-top:18px">התשובה האחרונה</div>';
+      if (!sqLog) {
+        h += '<div style="color:var(--text-3);margin-top:4px">עוד לא נשאלה שאלה בדפדפן הזה.</div>';
+      } else {
+        var when = new Date(sqLog.at);
+        var q = sqLog.q.length > 80 ? sqLog.q.slice(0, 80) + '…' : sqLog.q;
+        var res = !sqLog.done ? 'עדיין מחכה לתשובה…'
+          : sqLog.result === 'ok' ? 'נענתה תוך ' + sqSecs(sqLog.ms)
+          : sqLog.result === 'moved' ? 'התשובה הגיעה, אבל הטקסט שסימנת השתנה בינתיים ולכן לא הוחלף'
+          : 'לא נענתה';
+        h += '<div style="margin-top:4px;color:var(--text-2)">בשעה ' + when.toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' }) +
+          ', ' + when.toLocaleDateString('he-IL') + '</div>';
+        h += '<div style="margin-top:4px;padding:8px 10px;background:var(--chrome-2);border-radius:8px">' + sqEsc(q) + '</div>';
+        h += '<div style="margin-top:6px;font-weight:600;color:' + (sqLog.result === 'ok' ? 'var(--ok)' : sqLog.done ? 'var(--danger)' : 'var(--text-2)') + '">' + sqEsc(res) + '</div>';
+        h += '<ul style="list-style:none;margin:4px 0 0;padding:0">' + sqLog.steps.map(sqStepHtml).join('') + '</ul>';
+      }
+      h += '<div style="display:flex;gap:8px;margin-top:16px"><button type="button" data-sq="again" style="border:0;background:var(--accent);color:#fff;border-radius:8px;padding:6px 14px;cursor:pointer;font:inherit;font-weight:600">בדוק שוב</button></div>';
+      h += '</div>';
+      sqPanel.innerHTML = h;
+      sqPanel.querySelector('[data-sq="close"]').onclick = sqClosePanel;
+      sqPanel.querySelector('[data-sq="again"]').onclick = sqLiveCheck;
     }
 
     /* ---------- scan a page with the webcam: insert it as an image, or read its text (Tesseract, loaded on demand) ---------- */
